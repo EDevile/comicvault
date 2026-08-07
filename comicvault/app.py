@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .api import router
 from .registry import Registry
+from .users import UserManager
 
 WEB_ROOT = Path(__file__).resolve().parent.parent / "web"
 
@@ -23,9 +24,11 @@ def create_app(config_path: Path | None = None, headless: bool = False) -> FastA
     async def lifespan(instance: FastAPI) -> AsyncIterator[None]:
         yield
         instance.state.registry.shutdown()
+        instance.state.users.close()
 
     app = FastAPI(title="ComicVault", version=__version__, lifespan=lifespan)
     app.state.registry = Registry(config_path)
+    app.state.users = UserManager(app.state.registry.config_path.parent / "users.db")
     app.state.headless = headless
     app.state.version = __version__
     app.add_middleware(

@@ -1,11 +1,32 @@
 const BASE = '/api';
+const TOKEN_KEY = 'comicvault.token';
+
+let token = localStorage.getItem(TOKEN_KEY) || '';
+let onUnauthorized = null;
+
+export const auth = {
+  get token() { return token; },
+  set(value) {
+    token = value || '';
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  },
+  onUnauthorized(handler) { onUnauthorized = handler; },
+};
 
 async function request(path, options = {}) {
+  const headers = options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
   const response = await fetch(BASE + path, {
-    headers: options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' },
+    headers,
     ...options,
     body: options.body instanceof FormData ? options.body : options.body && JSON.stringify(options.body),
   });
+  if (response.status === 401) {
+    auth.set('');
+    if (onUnauthorized) onUnauthorized();
+    throw new Error('Sesión expirada');
+  }
   if (!response.ok) {
     let detail = response.statusText;
     try { detail = (await response.json()).detail || detail; } catch (_) { /* ignore */ }
@@ -26,6 +47,19 @@ const query = (params) => {
 
 export const api = {
   status: () => request('/status'),
+  me: () => request('/auth/me'),
+  login: async (username, password) => {
+    const result = await request('/auth/login', { method: 'POST', body: { username, password } });
+    auth.set(result.token);
+    return result.user;
+  },
+  logout: async () => {
+    try { await request('/auth/logout', { method: 'POST' }); } finally { auth.set(''); }
+  },
+  users: () => request('/users'),
+  createUser: (body) => request('/users', { method: 'POST', body }),
+  updateUser: (id, body) => request(`/users/${id}`, { method: 'PUT', body }),
+  deleteUser: (id) => request(`/users/${id}`, { method: 'DELETE' }),
   settings: () => request('/settings'),
   saveSettings: (values) => request('/settings', { method: 'PUT', body: values }),
   saveTheme: (name, variables) => request(`/themes/${encodeURIComponent(name)}`, { method: 'POST', body: variables }),
@@ -69,6 +103,11 @@ export const api = {
     const form = new FormData();
     form.append('file', file);
     return request(`/libraries/${encodeURIComponent(name)}/comics/${id}/cover`, { method: 'POST', body: form });
+  },
+  importCovers: (name, file) => {
+    const form = new FormData();
+    form.append('file', file);
+    return request(`/libraries/${encodeURIComponent(name)}/covers/import`, { method: 'POST', body: form });
   },
   uploadComics: (name, folder, files) => {
     const form = new FormData();

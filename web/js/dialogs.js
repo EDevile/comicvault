@@ -1,6 +1,6 @@
 import { api, exportCoversUrl, qrUrl } from './api.js';
 import { t } from './i18n.js';
-import { loadContent, refreshLibraryData, saveSettings, state } from './state.js';
+import { can, loadContent, refreshLibraryData, saveSettings, state } from './state.js';
 import { checkbox, closeModal, el, field, input, openModal, toast } from './ui.js';
 
 const THEMES = ['midnight', 'paper', 'ink', 'krypton', 'gotham', 'sunset', 'manga', 'sepia', 'ocean', 'vintage', 'neon', 'daylight'];
@@ -225,17 +225,14 @@ export function openTools() {
         },
       }),
       el('a', { class: 'button secondary', href: exportCoversUrl(state.library), text: t('exportCovers') }),
-      el('button', { class: 'button secondary', text: t('importCovers'), onclick: () => importInput.click() }),
-      el('button', { class: 'button secondary', text: 'Importar cómics…', onclick: () => uploadInput.click() }),
+      can.admin() && el('button', { class: 'button secondary', text: t('importCovers'), onclick: () => importInput.click() }),
+      can.admin() && el('button', { class: 'button secondary', text: 'Importar cómics…', onclick: () => uploadInput.click() }),
     ]),
     output,
   ]), [el('button', { class: 'button', text: 'Cerrar', onclick: closeModal })]);
 
   importInput.onchange = async () => {
-    const form = new FormData();
-    form.append('file', importInput.files[0]);
-    const response = await fetch(`/api/libraries/${encodeURIComponent(state.library)}/covers/import`, { method: 'POST', body: form });
-    const payload = await response.json();
+    const payload = await api.importCovers(state.library, importInput.files[0]);
     toast(`${payload.imported} carátulas importadas`);
     loadContent();
   };

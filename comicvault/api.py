@@ -9,13 +9,14 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from fastapi import APIRouter, Body, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from . import imaging, metadata_sources
 from .library import Library
 from .pagecache import cache
 from .registry import Registry
+from .users import ANONYMOUS, User, UserManager
 
 router = APIRouter(prefix="/api")
 
@@ -24,21 +25,155 @@ def get_registry(request: Request) -> Registry:
     return request.app.state.registry
 
 
-def get_library(request: Request, name: str) -> Library:
+def get_users(request: Request) -> UserManager:
+    return request.app.state.users
+
+
+def _token(request: Request) -> str:
+    header = request.headers.get("authorization", "")
+    if header.lower().startswith("bearer "):
+        return header[7:].strip()
+    return request.query_params.get("token") or request.cookies.get("cv_token") or ""
+
+
+def current_user(request: Request) -> User:
+    """Resolve the caller; falls back to a local admin while no account exists."""
+    users = get_users(request)
+    if not users.enabled:
+        return ANONYMOUS
+    user = users.resolve(_token(request))
+    if user is None:
+        raise HTTPException(status_code=401, detail="authentication required")
+    return user
+
+
+def require_editor(user: User = Depends(current_user)) -> User:
+    if not user.can("editor"):
+        raise HTTPException(status_code=403, detail="editor role required")
+    return user
+
+
+def require_admin(user: User = Depends(current_user)) -> User:
+    if not user.can("admin"):
+        raise HTTPException(status_code=403, detail="administrator role required")
+    return user
+
+
+def get_library(request: Request, name: str, user: User | None = None) -> Library:
+    if user is not None and not user.sees_library(name):
+        raise HTTPException(status_code=403, detail="library not available for this user")
     try:
         return get_registry(request).get(name)
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
 
+# ----------------------------------------------------------------------- auth
+@router.post("/auth/login")
+def login(request: Request, payload: dict = Body(...)) -> JSONResponse:
+    users = get_users(request)
+    result = users.login(
+        (payload.get("username") or "").strip(),
+        payload.get("password") or "",
+        payload.get("device", ""),
+    )
+    if result is None:
+        raise HTTPException(status_code=401, detail="invalid credentials")
+    user, token = result
+    response = JSONResponse({"token": token, "user": user.as_dict()})
+    response.set_cookie("cv_token", token, httponly=True, samesite="lax", max_age=30 * 24 * 3600)
+    return response
+
+
+@router.post("/auth/logout")
+def logout(request: Request) -> JSONResponse:
+    get_users(request).logout(_token(request))
+    response = JSONResponse({"ok": True})
+    response.delete_cookie("cv_token")
+    return response
+
+
+@router.get("/auth/me")
+def whoami(request: Request) -> dict:
+    users = get_users(request)
+    if not users.enabled:
+        return {"auth_enabled": False, "user": ANONYMOUS.as_dict()}
+    user = users.resolve(_token(request))
+    return {"auth_enabled": True, "user": user.as_dict() if user else None}
+
+
+# ---------------------------------------------------------------------- users
+@router.get("/users")
+def list_users(request: Request, _: User = Depends(require_admin)) -> list[dict]:
+    return get_users(request).list()
+
+
+@router.post("/users")
+def create_user(
+    request: Request, payload: dict = Body(...), user: User = Depends(current_user)
+) -> dict:
+    users = get_users(request)
+    # the very first account can be created without credentials to bootstrap the server
+    if users.enabled and not user.can("admin"):
+        raise HTTPException(status_code=403, detail="administrator role required")
+    try:
+        created = users.create(
+            payload.get("username", ""),
+            payload.get("password", ""),
+            payload.get("role", "reader"),
+            payload.get("display_name", ""),
+            payload.get("libraries"),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return created.as_dict()
+
+
+@router.put("/users/{user_id}")
+def update_user(
+    request: Request, user_id: int, payload: dict = Body(...),
+    user: User = Depends(current_user),
+) -> dict:
+    users = get_users(request)
+    editing_self = user.id == user_id
+    if not user.can("admin") and not editing_self:
+        raise HTTPException(status_code=403, detail="administrator role required")
+    if not user.can("admin"):
+        payload = {key: payload[key] for key in ("password", "display_name") if key in payload}
+    try:
+        updated = users.update(
+            user_id,
+            password=payload.get("password"),
+            role=payload.get("role"),
+            display_name=payload.get("display_name"),
+            libraries=payload.get("libraries"),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    if updated is None:
+        raise HTTPException(status_code=404, detail="user not found")
+    return updated.as_dict()
+
+
+@router.delete("/users/{user_id}")
+def delete_user(request: Request, user_id: int, _: User = Depends(require_admin)) -> dict:
+    try:
+        get_users(request).delete(user_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {"deleted": user_id}
+
+
 # --------------------------------------------------------------------- system
 @router.get("/status")
 def status(request: Request) -> dict:
     registry = get_registry(request)
+    users = get_users(request)
     return {
         "app": "ComicVault",
         "version": request.app.state.version,
         "headless": request.app.state.headless,
+        "auth_enabled": users.enabled,
         "libraries": [entry["name"] for entry in registry.entries()],
         "supported_formats": [
             "cbz", "cbr", "cb7", "cbt", "zip", "rar", "7z", "tar", "arj", "pdf",
@@ -54,19 +189,23 @@ def read_settings(request: Request) -> dict:
 
 
 @router.put("/settings")
-def write_settings(request: Request, values: dict = Body(...)) -> dict:
+def write_settings(
+    request: Request, values: dict = Body(...), _: User = Depends(require_admin)
+) -> dict:
     return get_registry(request).update_settings(values)
 
 
 @router.post("/themes/{name}")
-def save_theme(request: Request, name: str, variables: dict = Body(...)) -> dict:
+def save_theme(
+    request: Request, name: str, variables: dict = Body(...), _: User = Depends(require_admin)
+) -> dict:
     registry = get_registry(request)
     registry.save_theme(name, variables)
     return registry.custom_themes()
 
 
 @router.delete("/themes/{name}")
-def delete_theme(request: Request, name: str) -> dict:
+def delete_theme(request: Request, name: str, _: User = Depends(require_admin)) -> dict:
     registry = get_registry(request)
     registry.delete_theme(name)
     return registry.custom_themes()
@@ -98,19 +237,23 @@ def server_qr(request: Request) -> Response:
 
 # ------------------------------------------------------------------ libraries
 @router.get("/libraries")
-def list_libraries(request: Request) -> list[dict]:
+def list_libraries(request: Request, user: User = Depends(current_user)) -> list[dict]:
     registry = get_registry(request)
     result = []
     for entry in registry.entries():
+        if not user.sees_library(entry["name"]):
+            continue
         try:
-            result.append(registry.get(entry["name"]).stats())
+            result.append(registry.get(entry["name"]).stats(user.id))
         except Exception as error:  # noqa: BLE001 - report broken libraries too
             result.append({"name": entry["name"], "path": entry["path"], "error": str(error)})
     return result
 
 
 @router.post("/libraries")
-def create_library(request: Request, payload: dict = Body(...)) -> dict:
+def create_library(
+    request: Request, payload: dict = Body(...), _: User = Depends(require_admin)
+) -> dict:
     registry = get_registry(request)
     name = (payload.get("name") or "").strip()
     path = (payload.get("path") or "").strip()
@@ -124,7 +267,9 @@ def create_library(request: Request, payload: dict = Body(...)) -> dict:
 
 
 @router.put("/libraries/{name}")
-def rename_library(request: Request, name: str, payload: dict = Body(...)) -> dict:
+def rename_library(
+    request: Request, name: str, payload: dict = Body(...), _: User = Depends(require_admin)
+) -> dict:
     registry = get_registry(request)
     new_name = (payload.get("name") or "").strip()
     if not new_name:
@@ -134,36 +279,43 @@ def rename_library(request: Request, name: str, payload: dict = Body(...)) -> di
 
 
 @router.delete("/libraries/{name}")
-def delete_library(request: Request, name: str, purge: bool = False) -> dict:
+def delete_library(
+    request: Request, name: str, purge: bool = False, _: User = Depends(require_admin)
+) -> dict:
     get_registry(request).remove(name, delete_control_dir=purge)
     return {"removed": name, "purged": purge}
 
 
 @router.post("/libraries/{name}/update")
-def update_library(request: Request, name: str, folder: str = Body("", embed=True)) -> dict:
-    library = get_library(request, name)
+def update_library(
+    request: Request, name: str, folder: str = Body("", embed=True),
+    user: User = Depends(require_admin),
+) -> dict:
+    library = get_library(request, name, user)
     settings = get_registry(request).settings
     return library.update(folder, use_comicinfo=settings["use_comicinfo"])
 
 
 @router.get("/libraries/{name}/progress")
-def update_progress(request: Request, name: str) -> dict:
-    return get_library(request, name).progress.as_dict()
+def update_progress(request: Request, name: str, user: User = Depends(current_user)) -> dict:
+    return get_library(request, name, user).progress.as_dict()
 
 
 @router.get("/libraries/{name}/folders")
-def folder_tree(request: Request, name: str) -> list[dict]:
-    return get_library(request, name).folder_tree()
+def folder_tree(request: Request, name: str, user: User = Depends(current_user)) -> list[dict]:
+    return get_library(request, name, user).folder_tree()
 
 
 @router.get("/libraries/{name}/folder")
-def folder_contents(request: Request, name: str, path: str = "") -> dict:
-    library = get_library(request, name)
+def folder_contents(
+    request: Request, name: str, path: str = "", user: User = Depends(current_user)
+) -> dict:
+    library = get_library(request, name, user)
     return {
         "path": path,
         "folders": library.folder_children(path),
-        "comics": library.query_comics(folder=path),
-        "continue_reading": library.continue_reading(path or None),
+        "comics": library.query_comics(folder=path, user_id=user.id),
+        "continue_reading": library.continue_reading(path or None, user_id=user.id),
     }
 
 
@@ -182,8 +334,9 @@ def list_comics(
     descending: bool = False,
     limit: int | None = Query(None, ge=1, le=5000),
     offset: int = 0,
+    user: User = Depends(current_user),
 ) -> list[dict]:
-    library = get_library(request, name)
+    library = get_library(request, name, user)
     parsed_filters = json.loads(filters) if filters else {}
     return library.query_comics(
         folder=folder,
@@ -197,20 +350,25 @@ def list_comics(
         descending=descending,
         limit=limit,
         offset=offset,
+        user_id=user.id,
     )
 
 
 @router.get("/libraries/{name}/comics/{comic_id}")
-def read_comic(request: Request, name: str, comic_id: int) -> dict:
-    comic = get_library(request, name).comic_row(comic_id)
+def read_comic(
+    request: Request, name: str, comic_id: int, user: User = Depends(current_user)
+) -> dict:
+    comic = get_library(request, name, user).comic_row(comic_id, user.id)
     if comic is None:
         raise HTTPException(status_code=404, detail="comic not found")
     return comic
 
 
 @router.get("/libraries/{name}/comics/{comic_id}/cover")
-def comic_cover(request: Request, name: str, comic_id: int) -> Response:
-    library = get_library(request, name)
+def comic_cover(
+    request: Request, name: str, comic_id: int, user: User = Depends(current_user)
+) -> Response:
+    library = get_library(request, name, user)
     cover = library.cover_file(comic_id)
     if not cover.exists():
         raise HTTPException(status_code=404, detail="cover not available")
@@ -218,8 +376,11 @@ def comic_cover(request: Request, name: str, comic_id: int) -> Response:
 
 
 @router.post("/libraries/{name}/comics/{comic_id}/cover")
-async def set_cover(request: Request, name: str, comic_id: int, file: UploadFile = File(...)):
-    library = get_library(request, name)
+async def set_cover(
+    request: Request, name: str, comic_id: int, file: UploadFile = File(...),
+    user: User = Depends(require_editor),
+):
+    library = get_library(request, name, user)
     library.set_custom_cover(comic_id, await file.read())
     return {"ok": True}
 
@@ -241,9 +402,10 @@ def comic_page(
     auto_filter: bool = False,
     crop: bool = False,
     panel: int | None = None,
+    user: User = Depends(current_user),
 ) -> Response:
     """Stream a single page, decoded on demand and optionally post-processed."""
-    library = get_library(request, name)
+    library = get_library(request, name, user)
     comic = library.comic_row(comic_id)
     if comic is None:
         raise HTTPException(status_code=404, detail="comic not found")
@@ -286,9 +448,11 @@ def comic_page(
 
 
 @router.get("/libraries/{name}/comics/{comic_id}/panels/{page}")
-def comic_panels(request: Request, name: str, comic_id: int, page: int) -> dict:
+def comic_panels(
+    request: Request, name: str, comic_id: int, page: int, user: User = Depends(current_user)
+) -> dict:
     """Panel boxes for the panel-by-panel reading mode."""
-    library = get_library(request, name)
+    library = get_library(request, name, user)
     comic = library.comic_row(comic_id)
     if comic is None:
         raise HTTPException(status_code=404, detail="comic not found")
@@ -297,8 +461,10 @@ def comic_panels(request: Request, name: str, comic_id: int, page: int) -> dict:
 
 
 @router.get("/libraries/{name}/comics/{comic_id}/download")
-def download_comic(request: Request, name: str, comic_id: int) -> FileResponse:
-    library = get_library(request, name)
+def download_comic(
+    request: Request, name: str, comic_id: int, user: User = Depends(current_user)
+) -> FileResponse:
+    library = get_library(request, name, user)
     comic = library.comic_row(comic_id)
     if comic is None:
         raise HTTPException(status_code=404, detail="comic not found")
@@ -309,13 +475,16 @@ def download_comic(request: Request, name: str, comic_id: int) -> FileResponse:
 
 
 @router.post("/libraries/{name}/comics/{comic_id}/open")
-def open_comic(request: Request, name: str, comic_id: int, external: bool = False) -> dict:
+def open_comic(
+    request: Request, name: str, comic_id: int, external: bool = False,
+    user: User = Depends(current_user),
+) -> dict:
     """Register an open event and optionally launch a third party reader."""
-    library = get_library(request, name)
-    comic = library.comic_row(comic_id)
+    library = get_library(request, name, user)
+    comic = library.comic_row(comic_id, user.id)
     if comic is None:
         raise HTTPException(status_code=404, detail="comic not found")
-    library.open_comic_record(comic_id)
+    library.open_comic_record(comic_id, user.id)
     launched = False
     reader = get_registry(request).settings.get("external_reader")
     if external and reader:
@@ -325,175 +494,232 @@ def open_comic(request: Request, name: str, comic_id: int, external: bool = Fals
             stderr=subprocess.DEVNULL,
         )
         launched = True
-    return {"ok": True, "external_launched": launched, "comic": library.comic_row(comic_id)}
+    return {
+        "ok": True,
+        "external_launched": launched,
+        "comic": library.comic_row(comic_id, user.id),
+    }
 
 
 @router.post("/libraries/{name}/comics/{comic_id}/progress")
-def set_progress(request: Request, name: str, comic_id: int, payload: dict = Body(...)) -> dict:
-    library = get_library(request, name)
+def set_progress(
+    request: Request, name: str, comic_id: int, payload: dict = Body(...),
+    user: User = Depends(current_user),
+) -> dict:
+    library = get_library(request, name, user)
     comic = library.set_progress(
-        comic_id, int(payload.get("page", 1)), payload.get("read")
+        comic_id, int(payload.get("page", 1)), payload.get("read"), user_id=user.id
     )
     if comic is None:
         raise HTTPException(status_code=404, detail="comic not found")
     if "scroll" in payload:
-        library.set_setting(f"scroll:{comic_id}", float(payload["scroll"]))
-    comic["scroll"] = library.get_setting(f"scroll:{comic_id}", 0.0)
+        library.set_scroll(comic_id, float(payload["scroll"]), user.id)
+    comic["scroll"] = library.get_scroll(comic_id, user.id)
     return comic
 
 
 @router.get("/libraries/{name}/comics/{comic_id}/scroll")
-def get_scroll(request: Request, name: str, comic_id: int) -> dict:
-    library = get_library(request, name)
-    return {"scroll": library.get_setting(f"scroll:{comic_id}", 0.0)}
+def get_scroll(
+    request: Request, name: str, comic_id: int, user: User = Depends(current_user)
+) -> dict:
+    return {"scroll": get_library(request, name, user).get_scroll(comic_id, user.id)}
 
 
 @router.post("/libraries/{name}/comics/{comic_id}/bookmarks")
-def add_bookmark(request: Request, name: str, comic_id: int, payload: dict = Body(...)) -> dict:
-    library = get_library(request, name)
-    library.add_bookmark(comic_id, int(payload["page"]), payload.get("note", ""))
-    return library.comic_row(comic_id)
+def add_bookmark(
+    request: Request, name: str, comic_id: int, payload: dict = Body(...),
+    user: User = Depends(current_user),
+) -> dict:
+    library = get_library(request, name, user)
+    library.add_bookmark(comic_id, int(payload["page"]), payload.get("note", ""), user.id)
+    return library.comic_row(comic_id, user.id)
 
 
 @router.delete("/libraries/{name}/comics/{comic_id}/bookmarks/{page}")
-def delete_bookmark(request: Request, name: str, comic_id: int, page: int) -> dict:
-    library = get_library(request, name)
-    library.remove_bookmark(comic_id, page)
-    return library.comic_row(comic_id)
+def delete_bookmark(
+    request: Request, name: str, comic_id: int, page: int, user: User = Depends(current_user)
+) -> dict:
+    library = get_library(request, name, user)
+    library.remove_bookmark(comic_id, page, user.id)
+    return library.comic_row(comic_id, user.id)
 
 
 # ------------------------------------------------------------------ metadata
+PERSONAL_FIELDS = {"favorite", "rating", "read", "current_page"}
+
+
 @router.put("/libraries/{name}/metadata")
-def update_metadata(request: Request, name: str, payload: dict = Body(...)) -> dict:
-    """Single and batch metadata editing (only provided fields are written)."""
-    library = get_library(request, name)
+def update_metadata(
+    request: Request, name: str, payload: dict = Body(...),
+    user: User = Depends(current_user),
+) -> dict:
+    """Single and batch metadata editing (only provided fields are written).
+
+    Readers may only touch their own reading state; shared metadata needs the editor role.
+    """
+    library = get_library(request, name, user)
     comic_ids = [int(value) for value in payload.get("comic_ids", [])]
     values = payload.get("values", {})
+    if not user.can("editor") and not set(values) <= PERSONAL_FIELDS:
+        raise HTTPException(status_code=403, detail="editor role required to edit metadata")
     write_file = payload.get(
         "write_comicinfo", get_registry(request).settings.get("write_comicinfo", False)
     )
-    updated = library.update_metadata(comic_ids, values, write_file=write_file)
+    updated = library.update_metadata(
+        comic_ids, values, write_file=write_file and user.can("editor"), user_id=user.id
+    )
     return {"updated": updated}
 
 
 @router.post("/libraries/{name}/read")
-def mark_read(request: Request, name: str, payload: dict = Body(...)) -> dict:
-    library = get_library(request, name)
+def mark_read(
+    request: Request, name: str, payload: dict = Body(...),
+    user: User = Depends(current_user),
+) -> dict:
+    library = get_library(request, name, user)
     read = bool(payload.get("read", True))
     if payload.get("folder") is not None:
-        library.set_folder_read(payload["folder"], read)
+        library.set_folder_read(payload["folder"], read, user.id)
     else:
-        library.set_read([int(value) for value in payload.get("comic_ids", [])], read)
+        library.set_read([int(value) for value in payload.get("comic_ids", [])], read, user.id)
     return {"ok": True}
 
 
 @router.get("/libraries/{name}/tags")
-def list_tags(request: Request, name: str) -> list[dict]:
-    return get_library(request, name).all_tags()
+def list_tags(request: Request, name: str, user: User = Depends(current_user)) -> list[dict]:
+    return get_library(request, name, user).all_tags(user.id)
 
 
 @router.post("/libraries/{name}/tags")
-def add_tags(request: Request, name: str, payload: dict = Body(...)) -> dict:
-    library = get_library(request, name)
-    library.add_tags([int(v) for v in payload.get("comic_ids", [])], payload.get("tags", []))
-    return {"tags": library.all_tags()}
+def add_tags(
+    request: Request, name: str, payload: dict = Body(...),
+    user: User = Depends(current_user),
+) -> dict:
+    library = get_library(request, name, user)
+    library.add_tags(
+        [int(v) for v in payload.get("comic_ids", [])], payload.get("tags", []), user.id
+    )
+    return {"tags": library.all_tags(user.id)}
 
 
 @router.delete("/libraries/{name}/tags/{tag}")
-def remove_tag(request: Request, name: str, tag: str, comic_ids: str = "") -> dict:
-    library = get_library(request, name)
+def remove_tag(
+    request: Request, name: str, tag: str, comic_ids: str = "",
+    user: User = Depends(current_user),
+) -> dict:
+    library = get_library(request, name, user)
     ids = [int(value) for value in comic_ids.split(",") if value]
-    library.remove_tag(ids, tag)
-    return {"tags": library.all_tags()}
+    library.remove_tag(ids, tag, user.id)
+    return {"tags": library.all_tags(user.id)}
 
 
 @router.get("/libraries/{name}/reading-lists")
-def reading_lists(request: Request, name: str) -> list[dict]:
-    return get_library(request, name).reading_lists()
+def reading_lists(request: Request, name: str, user: User = Depends(current_user)) -> list[dict]:
+    return get_library(request, name, user).reading_lists()
 
 
 @router.post("/libraries/{name}/reading-lists")
-def create_reading_list(request: Request, name: str, payload: dict = Body(...)) -> dict:
-    library = get_library(request, name)
+def create_reading_list(
+    request: Request, name: str, payload: dict = Body(...),
+    user: User = Depends(require_editor),
+) -> dict:
+    library = get_library(request, name, user)
     list_id = library.create_reading_list(payload["name"], payload.get("parent_id"))
     return {"id": list_id, "lists": library.reading_lists()}
 
 
 @router.delete("/libraries/{name}/reading-lists/{list_id}")
-def delete_reading_list(request: Request, name: str, list_id: int) -> dict:
-    library = get_library(request, name)
+def delete_reading_list(
+    request: Request, name: str, list_id: int, user: User = Depends(require_editor)
+) -> dict:
+    library = get_library(request, name, user)
     library.delete_reading_list(list_id)
     return {"lists": library.reading_lists()}
 
 
 @router.post("/libraries/{name}/reading-lists/{list_id}/comics")
 def add_to_reading_list(
-    request: Request, name: str, list_id: int, payload: dict = Body(...)
+    request: Request, name: str, list_id: int, payload: dict = Body(...),
+    user: User = Depends(require_editor),
 ) -> dict:
-    library = get_library(request, name)
+    library = get_library(request, name, user)
     library.add_to_reading_list(list_id, [int(v) for v in payload.get("comic_ids", [])])
     return {"lists": library.reading_lists()}
 
 
 @router.delete("/libraries/{name}/reading-lists/{list_id}/comics")
 def remove_from_reading_list(
-    request: Request, name: str, list_id: int, comic_ids: str = ""
+    request: Request, name: str, list_id: int, comic_ids: str = "",
+    user: User = Depends(require_editor),
 ) -> dict:
-    library = get_library(request, name)
+    library = get_library(request, name, user)
     library.remove_from_reading_list(list_id, [int(v) for v in comic_ids.split(",") if v])
     return {"lists": library.reading_lists()}
 
 
 @router.get("/libraries/{name}/filters")
-def saved_filters(request: Request, name: str) -> list[dict]:
-    return get_library(request, name).saved_filters()
+def saved_filters(request: Request, name: str, user: User = Depends(current_user)) -> list[dict]:
+    return get_library(request, name, user).saved_filters()
 
 
 @router.post("/libraries/{name}/filters")
-def save_filter(request: Request, name: str, payload: dict = Body(...)) -> dict:
-    library = get_library(request, name)
+def save_filter(
+    request: Request, name: str, payload: dict = Body(...),
+    user: User = Depends(require_editor),
+) -> dict:
+    library = get_library(request, name, user)
     library.save_filter(payload["name"], payload.get("query", {}))
     return {"filters": library.saved_filters()}
 
 
 @router.delete("/libraries/{name}/filters/{filter_id}")
-def delete_filter(request: Request, name: str, filter_id: int) -> dict:
-    library = get_library(request, name)
+def delete_filter(
+    request: Request, name: str, filter_id: int, user: User = Depends(require_editor)
+) -> dict:
+    library = get_library(request, name, user)
     library.delete_filter(filter_id)
     return {"filters": library.saved_filters()}
 
 
 # --------------------------------------------------------------- maintenance
 @router.get("/libraries/{name}/duplicates")
-def duplicates(request: Request, name: str) -> list[dict]:
-    return get_library(request, name).duplicates()
+def duplicates(request: Request, name: str, user: User = Depends(current_user)) -> list[dict]:
+    return get_library(request, name, user).duplicates()
 
 
 @router.get("/libraries/{name}/missing")
-def missing_issues(request: Request, name: str) -> list[dict]:
-    return get_library(request, name).missing_issues()
+def missing_issues(request: Request, name: str, user: User = Depends(current_user)) -> list[dict]:
+    return get_library(request, name, user).missing_issues()
 
 
 @router.get("/libraries/{name}/covers/export")
-def export_covers(request: Request, name: str) -> FileResponse:
-    library = get_library(request, name)
+def export_covers(
+    request: Request, name: str, user: User = Depends(current_user)
+) -> FileResponse:
+    library = get_library(request, name, user)
     destination = Path(tempfile.gettempdir()) / f"{name}-covers.cvpack"
     library.export_covers(destination)
     return FileResponse(destination, filename=destination.name)
 
 
 @router.post("/libraries/{name}/covers/import")
-async def import_covers(request: Request, name: str, file: UploadFile = File(...)) -> dict:
-    library = get_library(request, name)
+async def import_covers(
+    request: Request, name: str, file: UploadFile = File(...),
+    user: User = Depends(require_editor),
+) -> dict:
+    library = get_library(request, name, user)
     temporary = Path(tempfile.gettempdir()) / f"import-{name}.cvpack"
     temporary.write_bytes(await file.read())
     return {"imported": library.import_covers(temporary)}
 
 
 @router.post("/libraries/{name}/import")
-def import_content(request: Request, name: str, payload: dict = Body(...)) -> dict:
+def import_content(
+    request: Request, name: str, payload: dict = Body(...),
+    user: User = Depends(require_admin),
+) -> dict:
     """Drag & drop import: copy external files/folders into the collection."""
-    library = get_library(request, name)
+    library = get_library(request, name, user)
     sources = [Path(item) for item in payload.get("paths", [])]
     missing = [str(item) for item in sources if not item.exists()]
     if missing:
@@ -503,9 +729,10 @@ def import_content(request: Request, name: str, payload: dict = Body(...)) -> di
 
 @router.post("/libraries/{name}/upload")
 async def upload_comics(
-    request: Request, name: str, folder: str = "", files: list[UploadFile] = File(...)
+    request: Request, name: str, folder: str = "", files: list[UploadFile] = File(...),
+    user: User = Depends(require_admin),
 ) -> dict:
-    library = get_library(request, name)
+    library = get_library(request, name, user)
     target = library.absolute(folder) if folder else library.path
     target.mkdir(parents=True, exist_ok=True)
     stored = []

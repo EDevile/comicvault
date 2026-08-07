@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import archives, comicinfo
-from .db import EDITABLE_COLUMNS, METADATA_COLUMNS, connect
+from .db import EDITABLE_COLUMNS, METADATA_COLUMNS, PER_USER_COLUMNS, connect
 from .natsort import entry_key, natural_key, parse_number
 
 CONTROL_DIR = ".comicvault"
@@ -247,16 +247,73 @@ class Library:
             node["children"].sort(key=lambda item: natural_key(item["name"]))
         return roots
 
-    def comic_row(self, comic_id: int) -> dict | None:
+    # --------------------------------------------------------- per-user state
+    def _apply_overlay(self, comics: list[dict], user_id: int) -> list[dict]:
+        """Replace the shared reading state with the state owned by ``user_id``."""
+        if not user_id or not comics:
+            return comics
+        by_id = {comic["id"]: comic for comic in comics}
+        placeholders = ",".join("?" * len(by_id))
+        rows = self.db.execute(
+            f"SELECT * FROM user_progress WHERE user_id = ? AND comic_id IN ({placeholders})",
+            [user_id, *by_id],
+        )
+        defaults = {"current_page": 1, "read": 0, "opened": 0, "last_opened": None,
+                    "favorite": 0, "rating": 0}
+        for comic in comics:
+            comic.update(defaults)
+        for row in rows:
+            comic = by_id[row["comic_id"]]
+            for column in PER_USER_COLUMNS:
+                comic[column] = row[column]
+        return comics
+
+    def _progress_expression(self, column: str, user_id: int) -> str:
+        if not user_id:
+            return f"c.{column}"
+        return (
+            f"COALESCE((SELECT up.{column} FROM user_progress up "
+            f"WHERE up.comic_id = c.id AND up.user_id = {int(user_id)}), "
+            f"{'NULL' if column == 'last_opened' else 0})"
+        )
+
+    def _set_progress_fields(self, comic_id: int, user_id: int, fields: dict) -> None:
+        if not fields:
+            return
+        if not user_id:
+            assignments = ", ".join(f"{key} = ?" for key in fields)
+            self.db.execute(
+                f"UPDATE comics SET {assignments} WHERE id = ?", [*fields.values(), comic_id]
+            )
+        else:
+            columns = list(fields)
+            self.db.execute(
+                f"INSERT INTO user_progress(user_id, comic_id, {', '.join(columns)}) "
+                f"VALUES (?, ?, {', '.join('?' * len(columns))}) "
+                "ON CONFLICT(user_id, comic_id) DO UPDATE SET "
+                + ", ".join(f"{key} = excluded.{key}" for key in columns),
+                [user_id, comic_id, *fields.values()],
+            )
+        self.db.commit()
+
+    def get_scroll(self, comic_id: int, user_id: int = 0) -> float:
+        return float(self.get_setting(f"scroll:{user_id}:{comic_id}", 0.0))
+
+    def set_scroll(self, comic_id: int, value: float, user_id: int = 0) -> None:
+        self.set_setting(f"scroll:{user_id}:{comic_id}", float(value))
+
+    def comic_row(self, comic_id: int, user_id: int = 0) -> dict | None:
         row = self.db.execute("SELECT * FROM comics WHERE id = ?", (comic_id,)).fetchone()
         if row is None:
             return None
-        comic = dict(row)
-        comic["tags"] = self.comic_tags(comic_id)
+        comic = self._apply_overlay([dict(row)], user_id)[0]
+        comic["tags"] = self.comic_tags(comic_id, user_id)
         comic["bookmarks"] = [
             dict(item)
             for item in self.db.execute(
-                "SELECT page, note FROM bookmarks WHERE comic_id = ? ORDER BY page", (comic_id,)
+                "SELECT page, note FROM bookmarks WHERE comic_id = ? AND user_id = ? "
+                "ORDER BY page",
+                (comic_id, user_id),
             )
         ]
         return comic
@@ -274,6 +331,7 @@ class Library:
         descending: bool = False,
         limit: int | None = None,
         offset: int = 0,
+        user_id: int = 0,
     ) -> list[dict]:
         """Main listing endpoint: folders, smart lists, tags, search and filters."""
         where: list[str] = []
@@ -293,24 +351,27 @@ class Library:
                 clause = " OR ".join(f"{column} LIKE ?" for column in searchable)
                 where.append(f"({clause})")
                 params.extend([f"%{term}%"] * len(searchable))
+        read_expr = self._progress_expression("read", user_id)
+        opened_expr = self._progress_expression("opened", user_id)
+        last_opened_expr = self._progress_expression("last_opened", user_id)
         if smart_list == "favorites":
-            where.append("c.favorite = 1")
+            where.append(f"{self._progress_expression('favorite', user_id)} = 1")
         elif smart_list == "reading":
-            where.append("c.opened = 1 AND c.read = 0")
+            where.append(f"{opened_expr} = 1 AND {read_expr} = 0")
         elif smart_list == "recent":
-            where.append("c.last_opened IS NOT NULL")
+            where.append(f"{last_opened_expr} IS NOT NULL")
         elif smart_list == "unread":
-            where.append("c.read = 0")
+            where.append(f"{read_expr} = 0")
         elif smart_list == "read":
-            where.append("c.read = 1")
+            where.append(f"{read_expr} = 1")
         elif smart_list == "added":
             pass
         if tag:
             where.append(
                 "c.id IN (SELECT ct.comic_id FROM comic_tags ct JOIN tags t ON t.id = ct.tag_id "
-                "WHERE t.name = ?)"
+                "WHERE t.name = ? AND t.user_id IN (0, ?))"
             )
-            params.append(tag)
+            params.extend([tag, user_id])
         if reading_list is not None:
             where.append("c.id IN (SELECT comic_id FROM reading_list_items WHERE list_id = ?)")
             params.append(reading_list)
@@ -323,7 +384,7 @@ class Library:
             + (" WHERE " + " AND ".join(where) if where else "")
         )
         order = {
-            "recent": " ORDER BY c.last_opened DESC",
+            "recent": f" ORDER BY {last_opened_expr} DESC",
             "added": " ORDER BY c.added DESC, c.id DESC",
             "rating": " ORDER BY c.rating DESC",
         }.get(smart_list if smart_list in {"recent", "added"} else sort, "")
@@ -335,10 +396,11 @@ class Library:
             )
         elif descending:
             rows.reverse()
+        rows = self._apply_overlay(rows, user_id)
         if limit is not None:
             rows = rows[offset : offset + limit]
         for comic in rows:
-            comic["tags"] = self.comic_tags(comic["id"])
+            comic["tags"] = self.comic_tags(comic["id"], user_id)
         return rows
 
     def folder_children(self, folder: str) -> list[dict]:
@@ -362,25 +424,38 @@ class Library:
             child["cover_comic_id"] = cover["id"] if cover else None
         return children
 
-    def continue_reading(self, folder: str | None = None, limit: int = 12) -> list[dict]:
+    def continue_reading(
+        self, folder: str | None = None, limit: int = 12, user_id: int = 0
+    ) -> list[dict]:
         comics = self.query_comics(
-            folder=folder, recursive=folder is not None, smart_list="reading", sort="recent"
+            folder=folder, recursive=folder is not None, smart_list="reading", sort="recent",
+            user_id=user_id,
         )
         comics.sort(key=lambda comic: comic.get("last_opened") or "", reverse=True)
         return comics[:limit]
 
     # --------------------------------------------------------------- metadata
-    def update_metadata(self, comic_ids: list[int], values: dict, write_file: bool = False) -> int:
-        """Update one or many comics; only the provided fields are touched."""
+    def update_metadata(
+        self, comic_ids: list[int], values: dict, write_file: bool = False, user_id: int = 0
+    ) -> int:
+        """Update one or many comics; only the provided fields are touched.
+
+        Reading state (progress, favourite, rating) belongs to ``user_id`` while the
+        remaining metadata is shared by the whole library.
+        """
         fields = {key: value for key, value in values.items() if key in EDITABLE_COLUMNS}
         if not fields or not comic_ids:
             return 0
-        assignments = ", ".join(f"{key} = ?" for key in fields)
+        personal = {key: fields.pop(key) for key in list(fields) if key in PER_USER_COLUMNS}
         for comic_id in comic_ids:
-            self.db.execute(
-                f"UPDATE comics SET {assignments} WHERE id = ?",
-                [*fields.values(), comic_id],
-            )
+            self._set_progress_fields(comic_id, user_id, personal)
+        if fields:
+            assignments = ", ".join(f"{key} = ?" for key in fields)
+            for comic_id in comic_ids:
+                self.db.execute(
+                    f"UPDATE comics SET {assignments} WHERE id = ?",
+                    [*fields.values(), comic_id],
+                )
         self.db.commit()
         if write_file:
             for comic_id in comic_ids:
@@ -418,32 +493,38 @@ class Library:
         self.db.commit()
 
     # ------------------------------------------------------------------- tags
-    def comic_tags(self, comic_id: int) -> list[str]:
+    def comic_tags(self, comic_id: int, user_id: int = 0) -> list[str]:
         return [
             row["name"]
             for row in self.db.execute(
-                "SELECT t.name FROM tags t JOIN comic_tags ct ON ct.tag_id = t.id "
-                "WHERE ct.comic_id = ? ORDER BY t.name",
-                (comic_id,),
+                "SELECT DISTINCT t.name FROM tags t JOIN comic_tags ct ON ct.tag_id = t.id "
+                "WHERE ct.comic_id = ? AND t.user_id IN (0, ?) ORDER BY t.name",
+                (comic_id, user_id),
             )
         ]
 
-    def all_tags(self) -> list[dict]:
+    def all_tags(self, user_id: int = 0) -> list[dict]:
         return [
             dict(row)
             for row in self.db.execute(
-                "SELECT t.name, COUNT(ct.comic_id) AS count FROM tags t "
-                "LEFT JOIN comic_tags ct ON ct.tag_id = t.id GROUP BY t.id ORDER BY t.name"
+                "SELECT t.name, t.user_id, COUNT(ct.comic_id) AS count FROM tags t "
+                "LEFT JOIN comic_tags ct ON ct.tag_id = t.id WHERE t.user_id IN (0, ?) "
+                "GROUP BY t.id ORDER BY t.name",
+                (user_id,),
             )
         ]
 
-    def add_tags(self, comic_ids: list[int], tags: list[str]) -> None:
+    def add_tags(self, comic_ids: list[int], tags: list[str], user_id: int = 0) -> None:
         for name in tags:
             name = name.strip()
             if not name:
                 continue
-            self.db.execute("INSERT OR IGNORE INTO tags(name) VALUES (?)", (name,))
-            tag_id = self.db.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()["id"]
+            self.db.execute(
+                "INSERT OR IGNORE INTO tags(name, user_id) VALUES (?, ?)", (name, user_id)
+            )
+            tag_id = self.db.execute(
+                "SELECT id FROM tags WHERE name = ? AND user_id = ?", (name, user_id)
+            ).fetchone()["id"]
             for comic_id in comic_ids:
                 self.db.execute(
                     "INSERT OR IGNORE INTO comic_tags(comic_id, tag_id) VALUES (?, ?)",
@@ -451,14 +532,16 @@ class Library:
                 )
         self.db.commit()
 
-    def remove_tag(self, comic_ids: list[int], tag: str) -> None:
-        row = self.db.execute("SELECT id FROM tags WHERE name = ?", (tag,)).fetchone()
-        if row is None:
-            return
-        for comic_id in comic_ids:
-            self.db.execute(
-                "DELETE FROM comic_tags WHERE comic_id = ? AND tag_id = ?", (comic_id, row["id"])
-            )
+    def remove_tag(self, comic_ids: list[int], tag: str, user_id: int = 0) -> None:
+        rows = self.db.execute(
+            "SELECT id FROM tags WHERE name = ? AND user_id IN (0, ?)", (tag, user_id)
+        ).fetchall()
+        for row in rows:
+            for comic_id in comic_ids:
+                self.db.execute(
+                    "DELETE FROM comic_tags WHERE comic_id = ? AND tag_id = ?",
+                    (comic_id, row["id"]),
+                )
         self.db.commit()
 
     # ---------------------------------------------------------- reading lists
@@ -506,52 +589,69 @@ class Library:
         self.db.commit()
 
     # -------------------------------------------------------- reading status
-    def open_comic_record(self, comic_id: int) -> None:
+    def open_comic_record(self, comic_id: int, user_id: int = 0) -> None:
+        if not user_id:
+            self.db.execute(
+                "UPDATE comics SET opened = 1, last_opened = datetime('now') WHERE id = ?",
+                (comic_id,),
+            )
+            self.db.commit()
+            return
         self.db.execute(
-            "UPDATE comics SET opened = 1, last_opened = datetime('now') WHERE id = ?", (comic_id,)
+            "INSERT INTO user_progress(user_id, comic_id, opened, last_opened) "
+            "VALUES (?, ?, 1, datetime('now')) ON CONFLICT(user_id, comic_id) DO UPDATE SET "
+            "opened = 1, last_opened = datetime('now')",
+            (user_id, comic_id),
         )
         self.db.commit()
 
-    def set_progress(self, comic_id: int, page: int, read: bool | None = None) -> dict | None:
-        comic = self.comic_row(comic_id)
+    def set_progress(
+        self, comic_id: int, page: int, read: bool | None = None, user_id: int = 0
+    ) -> dict | None:
+        comic = self.comic_row(comic_id, user_id)
         if comic is None:
             return None
         page = max(1, min(page, comic["num_pages"] or page))
         finished = read if read is not None else page >= (comic["num_pages"] or page)
-        self.db.execute(
-            "UPDATE comics SET current_page = ?, read = ?, opened = 1, "
-            "last_opened = datetime('now') WHERE id = ?",
-            (page, int(bool(finished)), comic_id),
+        self._set_progress_fields(
+            comic_id,
+            user_id,
+            {"current_page": page, "read": int(bool(finished)), "opened": 1},
         )
-        self.db.commit()
-        return self.comic_row(comic_id)
+        self.open_comic_record(comic_id, user_id)
+        return self.comic_row(comic_id, user_id)
 
-    def set_read(self, comic_ids: list[int], read: bool) -> None:
+    def set_read(self, comic_ids: list[int], read: bool, user_id: int = 0) -> None:
         for comic_id in comic_ids:
-            self.db.execute(
-                "UPDATE comics SET read = ?, current_page = CASE WHEN ? THEN num_pages ELSE 1 END, "
-                "opened = CASE WHEN ? THEN 1 ELSE opened END WHERE id = ?",
-                (int(read), int(read), int(read), comic_id),
+            row = self.db.execute(
+                "SELECT num_pages FROM comics WHERE id = ?", (comic_id,)
+            ).fetchone()
+            pages = row["num_pages"] if row else 1
+            self._set_progress_fields(
+                comic_id,
+                user_id,
+                {"read": int(read), "current_page": pages if read else 1,
+                 "opened": 1 if read else 0},
             )
-        self.db.commit()
 
-    def set_folder_read(self, folder: str, read: bool) -> None:
+    def set_folder_read(self, folder: str, read: bool, user_id: int = 0) -> None:
         rows = self.db.execute(
             "SELECT id FROM comics WHERE path LIKE ?", (f"{folder}/%" if folder else "%",)
         ).fetchall()
-        self.set_read([row["id"] for row in rows], read)
+        self.set_read([row["id"] for row in rows], read, user_id)
 
-    def add_bookmark(self, comic_id: int, page: int, note: str = "") -> None:
+    def add_bookmark(self, comic_id: int, page: int, note: str = "", user_id: int = 0) -> None:
         self.db.execute(
-            "INSERT INTO bookmarks(comic_id, page, note) VALUES (?, ?, ?) "
-            "ON CONFLICT(comic_id, page) DO UPDATE SET note = excluded.note",
-            (comic_id, page, note),
+            "INSERT INTO bookmarks(comic_id, user_id, page, note) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(comic_id, user_id, page) DO UPDATE SET note = excluded.note",
+            (comic_id, user_id, page, note),
         )
         self.db.commit()
 
-    def remove_bookmark(self, comic_id: int, page: int) -> None:
+    def remove_bookmark(self, comic_id: int, page: int, user_id: int = 0) -> None:
         self.db.execute(
-            "DELETE FROM bookmarks WHERE comic_id = ? AND page = ?", (comic_id, page)
+            "DELETE FROM bookmarks WHERE comic_id = ? AND page = ? AND user_id = ?",
+            (comic_id, page, user_id),
         )
         self.db.commit()
 
@@ -678,10 +778,12 @@ class Library:
         self.update(destination_folder)
         return copied
 
-    def stats(self) -> dict:
+    def stats(self, user_id: int = 0) -> dict:
         row = self.db.execute(
-            "SELECT COUNT(*) AS comics, SUM(read) AS read, SUM(favorite) AS favorites, "
-            "SUM(num_pages) AS pages, SUM(size) AS size FROM comics"
+            "SELECT COUNT(*) AS comics, "
+            f"SUM({self._progress_expression('read', user_id)}) AS read, "
+            f"SUM({self._progress_expression('favorite', user_id)}) AS favorites, "
+            "SUM(num_pages) AS pages, SUM(size) AS size FROM comics c"
         ).fetchone()
         folders = self.db.execute("SELECT COUNT(*) AS n FROM folders").fetchone()["n"]
         return {
