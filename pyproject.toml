@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "comicvault"
+version = "1.0.0"
+description = "Comic, manga and webcomic library manager, reader and streaming server"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "python-multipart>=0.0.9",
+    "pillow>=10.2",
+    "rarfile>=4.1",
+    "py7zr>=0.20",
+    "pymupdf>=1.23",
+    "qrcode>=7.4",
+    "httpx>=0.26",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.3"]
+
+[project.scripts]
+comicvault = "comicvault.cli:main"
+
+[tool.setuptools]
+packages = ["comicvault"]
+
+[tool.setuptools.package-data]
+comicvault = []
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

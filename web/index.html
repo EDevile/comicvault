@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ComicVault</title>
+<link rel="stylesheet" href="css/themes.css">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body data-theme="midnight">
+<header class="topbar">
+  <button id="toggle-sidebar" class="icon-button" title="Barra lateral">☰</button>
+  <span class="brand">Comic<strong>Vault</strong></span>
+  <select id="library-select" class="control" aria-label="Biblioteca"></select>
+  <div class="search-wrapper">
+    <input id="search" class="control search" type="search" placeholder="Buscar…" autocomplete="off">
+  </div>
+  <div class="view-modes" id="view-modes">
+    <button class="icon-button" data-view="grid" title="Cuadrícula">▦</button>
+    <button class="icon-button" data-view="detail" title="Información detallada">▤</button>
+    <button class="icon-button" data-view="table" title="Tabla">☰</button>
+    <button class="icon-button" data-view="coverflow" title="Cover Flow">◉</button>
+    <button class="icon-button" data-view="strip" title="Tira">▬</button>
+    <button class="icon-button" data-view="overlapped" title="Tira superpuesta">▩</button>
+  </div>
+  <select id="sort-select" class="control" aria-label="Orden">
+    <option value="natural">Orden natural</option>
+    <option value="title">Título</option>
+    <option value="series">Serie y número</option>
+    <option value="rating">Puntuación</option>
+    <option value="date">Fecha</option>
+  </select>
+  <button id="filters-button" class="icon-button" title="Filtros avanzados">⛃</button>
+  <button id="update-button" class="icon-button" title="Actualizar biblioteca">⟳</button>
+  <button id="tools-button" class="icon-button" title="Herramientas">🛠</button>
+  <button id="settings-button" class="icon-button" title="Ajustes">⚙</button>
+  <button id="fullscreen-button" class="icon-button" title="Pantalla completa">⛶</button>
+</header>
+
+<div class="layout">
+  <aside id="sidebar" class="sidebar"></aside>
+  <main id="main" class="main">
+    <div id="scan-progress" class="scan-progress hidden"></div>
+    <section id="continue-reading" class="banner hidden"></section>
+    <section id="folders" class="folder-strip"></section>
+    <section id="content" class="content"></section>
+  </main>
+  <aside id="details" class="details hidden"></aside>
+</div>
+
+<div id="reader" class="reader hidden"></div>
+<div id="modal" class="modal hidden"></div>
+<div id="preview" class="hover-preview hidden"></div>
+<div id="toast" class="toast hidden"></div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
