@@ -1,9 +1,10 @@
-import { api } from './api.js';
+import { api, auth } from './api.js';
+import { firstAdminSetup, initSession, openUsersDialog, requireLogin } from './auth.js';
 import { openMetadataEditor, renderDetails } from './details.js';
 import { openFiltersDialog, openLibraryDialog, openSettings, openTools } from './dialogs.js';
 import { handleReaderKey, isReaderOpen, openReader } from './reader.js';
 import { renderSidebar } from './sidebar.js';
-import { loadContent, loadSettings, refreshLibraryData, saveSettings, state, subscribe } from './state.js';
+import { can, loadContent, loadSettings, refreshLibraryData, saveSettings, state, subscribe } from './state.js';
 import { debounce, el, toast } from './ui.js';
 import { renderContent } from './views.js';
 
@@ -78,6 +79,23 @@ function bindTopbar() {
     updateLibrary(state.library, state.view.type === 'folder' ? state.view.folder : '');
   document.getElementById('fullscreen-button').onclick = () =>
     (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen());
+  document.getElementById('users-button').onclick = openUsersDialog;
+  document.getElementById('logout-button').onclick = async () => {
+    await api.logout();
+    window.location.reload();
+  };
+}
+
+/** Hide the actions the current role is not allowed to perform. */
+function applyPermissions() {
+  const session = document.getElementById('session');
+  session.textContent = state.authEnabled ? `${state.user.display_name} · ${state.user.role}` : '';
+  session.classList.toggle('hidden', !state.authEnabled);
+  document.getElementById('logout-button').classList.toggle('hidden', !state.authEnabled);
+  document.getElementById('users-button').classList.toggle('hidden', !can.admin());
+  document.getElementById('update-button').classList.toggle('hidden', !can.admin());
+  document.getElementById('settings-button').classList.toggle('hidden', !can.admin());
+  document.body.classList.toggle('read-only', !can.edit());
 }
 
 function bindShortcuts() {
@@ -133,8 +151,16 @@ function bindEvents() {
   document.addEventListener('sidebar-refresh', renderSidebar);
 }
 
-async function main() {
+async function start() {
   await loadSettings();
+  applyPermissions();
+  await reloadLibraries();
+  if (!state.libraries.length && can.admin()) openLibraryDialog();
+}
+
+async function main() {
+  auth.onUnauthorized(() => requireLogin(start));
+  const session = await initSession();
   bindTopbar();
   bindShortcuts();
   bindDragAndDrop();
@@ -145,8 +171,17 @@ async function main() {
       button.classList.toggle('active', button.dataset.view === state.settings.view_mode));
     document.getElementById('sort-select').value = state.sort;
   });
-  await reloadLibraries();
-  if (!state.libraries.length) openLibraryDialog();
+  if (!session.auth_enabled) {
+    // no accounts yet: offer to secure the server before exposing the library
+    firstAdminSetup(start);
+    await start();
+    return;
+  }
+  if (!session.user) {
+    requireLogin(start);
+    return;
+  }
+  await start();
 }
 
 main().catch((error) => toast(error.message, true));

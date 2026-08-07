@@ -20,7 +20,14 @@ export const state = {
   tags: [],
   readingLists: [],
   current: null,
+  authEnabled: false,
+  user: null,
   listeners: new Set(),
+};
+
+export const can = {
+  edit: () => !state.authEnabled || ['admin', 'editor'].includes(state.user?.role),
+  admin: () => !state.authEnabled || state.user?.role === 'admin',
 };
 
 export function subscribe(listener) {

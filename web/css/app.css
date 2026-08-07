@@ -213,3 +213,9 @@ table.table tr.selected { background: var(--panel); }
 .scan-progress .track { height: 6px; background: var(--bg-alt); border-radius: 4px; margin-top: 6px; overflow: hidden; }
 .scan-progress .fill { height: 100%; background: var(--accent); width: 0; transition: width .3s; }
 .empty { color: var(--text-dim); padding: 40px; text-align: center; }
+
+/* ----------------------------------------------------------------- accounts */
+.session { color: var(--text-dim); font-size: .85em; white-space: nowrap; }
+.user-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.user-row { display: grid; grid-template-columns: 1fr auto auto auto; gap: 8px; align-items: center; }
+body.read-only [data-requires-edit] { display: none; }

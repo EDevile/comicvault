@@ -1,6 +1,6 @@
 import { api } from './api.js';
 import { t } from './i18n.js';
-import { loadContent, refreshLibraryData, saveSettings, state } from './state.js';
+import { can, loadContent, refreshLibraryData, saveSettings, state } from './state.js';
 import { el, toast } from './ui.js';
 
 const DEFAULT_ORDER = ['smart', 'folders', 'tags', 'readingLists', 'filters'];
@@ -68,7 +68,7 @@ function librariesSection() {
     el('div', { class: 'side-title' }, [
       el('span', { text: t('libraries') }),
       el('span', { class: 'spacer' }),
-      el('button', {
+      can.admin() && el('button', {
         class: 'icon-button', title: t('newLibrary'), text: '＋',
         onclick: () => document.dispatchEvent(new CustomEvent('open-library-dialog')),
       }),
@@ -80,7 +80,7 @@ function librariesSection() {
       count: library.comics ?? 0,
       active: library.name === state.library,
       onclick: () => document.dispatchEvent(new CustomEvent('select-library', { detail: library.name })),
-      oncontextmenu: async () => {
+      oncontextmenu: can.admin() && (async () => {
         const action = prompt(`Biblioteca "${library.name}": escribe "renombrar", "borrar" o "actualizar"`);
         if (action === 'renombrar') {
           const newName = prompt('Nuevo nombre', library.name);
@@ -93,7 +93,7 @@ function librariesSection() {
         } else if (action === 'actualizar') {
           document.dispatchEvent(new CustomEvent('update-library', { detail: { name: library.name } }));
         }
-      },
+      }),
     }));
   });
   return section;

@@ -1,6 +1,6 @@
 import { api, coverUrl, downloadUrl } from './api.js';
 import { t } from './i18n.js';
-import { loadContent, refreshLibraryData, state } from './state.js';
+import { can, loadContent, refreshLibraryData, state } from './state.js';
 import { checkbox, closeModal, el, field, input, openModal, stars, toast } from './ui.js';
 import { comicTitle } from './views.js';
 
@@ -46,17 +46,17 @@ export function renderDetails(comic) {
       checkbox(t('favorite'), comic.favorite, (checked) => save({ favorite: checked ? 1 : 0 })),
       checkbox(t('markRead'), comic.read, (checked) => save({ read: checked ? 1 : 0, current_page: checked ? comic.num_pages : 1 })),
     ]),
-    field('Tipo', typeSelect),
+    can.edit() ? field('Tipo', typeSelect) : el('div', { class: 'sub', text: `Tipo: ${comic.type}` }),
     tagEditor(comic),
     el('div', { class: 'button-row' }, [
-      el('button', { class: 'button secondary', text: 'Editar metadatos', onclick: () => openMetadataEditor([comic]) }),
-      el('button', { class: 'button secondary', text: 'Comic Vine', onclick: () => openOnlineSearch(comic) }),
-      el('button', { class: 'button secondary', text: 'Portada…', onclick: () => pickCover(comic) }),
+      can.edit() && el('button', { class: 'button secondary', text: 'Editar metadatos', onclick: () => openMetadataEditor([comic]) }),
+      can.edit() && el('button', { class: 'button secondary', text: 'Comic Vine', onclick: () => openOnlineSearch(comic) }),
+      can.edit() && el('button', { class: 'button secondary', text: 'Portada…', onclick: () => pickCover(comic) }),
       el('a', { class: 'button secondary', href: downloadUrl(state.library, comic.id), text: t('download') }),
     ]),
     el('div', { class: 'field' }, [
       el('label', { text: 'Sinopsis' }),
-      el('textarea', { rows: 5, onchange: (event) => save({ synopsis: event.target.value }), text: comic.synopsis || '' }),
+      el('textarea', { rows: 5, readonly: !can.edit(), onchange: (event) => save({ synopsis: event.target.value }), text: comic.synopsis || '' }),
     ]),
     el('div', { class: 'sub', html: infoTable(comic) }),
     comic.bookmarks && comic.bookmarks.length
